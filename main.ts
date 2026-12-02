@@ -20,9 +20,11 @@
 //
 // Costs discipline: every round trip pays ~30 bps in fee + slippage (plus
 // impact), so the bot trades small and only on multi-sigma signals; the core
-// does the heavy lifting and the overlay only nudges. No wall clock, no
-// network, no randomness: every decision is a pure function of the bars seen
-// so far, so two runs on the same data produce identical orders.
+// does the heavy lifting and the overlay only nudges. Orders placed in one
+// reply are netted against each other (buys vs the weight cap, sells vs the
+// position held) because the harness state is a batch-start snapshot. No wall
+// clock, no network, no randomness: every decision is a pure function of the
+// bars seen so far, so two runs on the same data produce identical orders.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
@@ -151,23 +153,38 @@ await runBars({
 
     // Cash available for buys this reply (sells in this reply never fund buys).
     let cashLeft = state.cash;
+    // Orders placed earlier in this same reply are NOT yet reflected in
+    // `state` (positions / weightRoom are batch-start snapshots), so track
+    // them here: without this, a tilt buy plus a dip buy, or a tilt sell
+    // plus dip recovery sells, for the same asset in one batch could
+    // together exceed the weight cap / the position held and get rejected.
+    const boughtThisReply = new Map<Sym, bigint>();
+    const soldThisReply = new Map<Sym, bigint>();
+    for (const s of SYMBOLS) {
+      boughtThisReply.set(s, 0n);
+      soldThisReply.set(s, 0n);
+    }
     const pushBuy = (symbol: Sym, amt: bigint): void => {
       if (amt < 1_000_000n) return;
       if (amt > cashLeft) amt = cashLeft;
       if (amt < 1_000_000n) return;
-      const room = state.weightRoom(symbol);
+      const room = state.weightRoom(symbol) - boughtThisReply.get(symbol)!;
       if (amt > room) amt = room;
       if (amt < 1_000_000n) return;
       orders.push({ side: 'buy', symbol, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS });
       cashLeft -= amt;
+      boughtThisReply.set(symbol, boughtThisReply.get(symbol)! + amt);
     };
-    const pushSell = (symbol: Sym, qty: bigint): void => {
-      const held = state.positions.get(symbol)?.qty ?? 0n;
+    // Returns the quantity actually ordered (0n when nothing was placed).
+    const pushSell = (symbol: Sym, qty: bigint): bigint => {
+      const held = (state.positions.get(symbol)?.qty ?? 0n) - soldThisReply.get(symbol)!;
       if (qty > held) qty = held;
-      if (qty <= 0n) return;
+      if (qty <= 0n) return 0n;
       const val = state.value(symbol, qty);
-      if (val < 1_000_000n && qty < held) return; // below min notional unless emptying
+      if (val < 1_000_000n && qty < held) return 0n; // below min notional unless emptying
       orders.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      soldThisReply.set(symbol, soldThisReply.get(symbol)! + qty);
+      return qty;
     };
 
     // 2. CONTRARIAN TILT: refresh targets every 60 bars from 240-bar z-scores.
@@ -210,9 +227,12 @@ await runBars({
       const closeNum = Number(close);
       for (const lot of [...lots]) {
         if (closeNum >= lot.entry * (1 + DIP_RECOVERY) || (state.seq - lot.bar > DIP_MAX_HOLD && closeNum > lot.entry)) {
-          pushSell(s, lot.qty);
-          const idx = lots.indexOf(lot);
-          if (idx >= 0) lots.splice(idx, 1);
+          // Only drop the lot from tracking when a sell was actually placed;
+          // otherwise it stays open and retries next batch.
+          if (pushSell(s, lot.qty) > 0n) {
+            const idx = lots.indexOf(lot);
+            if (idx >= 0) lots.splice(idx, 1);
+          }
         }
       }
 
@@ -226,7 +246,11 @@ await runBars({
         state.seq - lastDipBar.get(s)! > DIP_COOLDOWN &&
         cashLeft - MIN_CASH_AFTER_DIP >= 1_000_000n
       ) {
-        const amt = DIP_SIZE < cashLeft - MIN_CASH_AFTER_DIP ? DIP_SIZE : cashLeft - MIN_CASH_AFTER_DIP;
+        const affordable = cashLeft - MIN_CASH_AFTER_DIP;
+        const room = state.weightRoom(s) - boughtThisReply.get(s)!;
+        let amt = DIP_SIZE < affordable ? DIP_SIZE : affordable;
+        if (amt > room) amt = room;
+        if (amt < 1_000_000n) continue; // no room under the weight cap: skip, no cooldown set
         dipCounter += 1;
         orders.push({
           side: 'buy',
@@ -236,6 +260,7 @@ await runBars({
           client_id: `dip${dipCounter}`,
         });
         cashLeft -= amt;
+        boughtThisReply.set(s, boughtThisReply.get(s)! + amt);
         lastDipBar.set(s, state.seq);
       }
     }
